@@ -48,8 +48,10 @@ export const getBoardBounds = (
     !isFinitePoint(center) ||
     typeof width !== "number" ||
     !Number.isFinite(width) ||
+    width <= 0 ||
     typeof height !== "number" ||
-    !Number.isFinite(height)
+    !Number.isFinite(height) ||
+    height <= 0
   ) {
     return null
   }
