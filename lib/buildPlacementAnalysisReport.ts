@@ -1,15 +1,26 @@
+import type { LayerRef, NinePointAnchor, PcbPort } from "circuit-json"
 import Flatbush from "flatbush"
 import RBush from "rbush"
-import type { LayerRef, NinePointAnchor, PcbPort } from "circuit-json"
+import {
+  getNonRectangularBoardOutline,
+  getOutlineSampleAxisValues,
+  getOutsidePolygonBoardEdgeStatus,
+  getPolygonArea,
+  getPolygonExpansionLimit,
+  getRectPolygonIntersectionArea,
+  isBoundsInsidePolygon,
+  isPointStrictlyInsidePolygon,
+  type PcbPoint,
+} from "./board-outline-geometry"
 import { getBoardBounds } from "./getBoardBounds"
 import type {
-  PlacementAreaBounds,
   ComponentBoardEdgeStatus,
   PlacementAnalysisReport,
-  PlacementEmptySpace,
+  PlacementAreaBounds,
   PlacementBoardTopLayerReport,
   PlacementCluster,
   PlacementComponentStatus,
+  PlacementEmptySpace,
   PlacementIssue,
   PlacementIssueType,
 } from "./types"
@@ -287,12 +298,28 @@ const getMoveDirectionForEdge = (
   }
 }
 
-const getBoardEdgeStatus = (
+type BoardEdgeAssessment = {
+  status: ComponentBoardEdgeStatus
+  /** False when no single cardinal move is known to clear the board edge. */
+  hasCardinalClearingMove: boolean
+}
+
+const getBoardEdgeAssessment = (
   bounds: Bounds | null,
   boardBounds: Bounds | null,
   componentName: string,
-): ComponentBoardEdgeStatus | null => {
+  boardOutline: readonly PcbPoint[] | null = null,
+): BoardEdgeAssessment | null => {
   if (!bounds || !boardBounds) return null
+
+  if (boardOutline && !isBoundsInsidePolygon(bounds, boardOutline)) {
+    return getOutsidePolygonBoardEdgeStatus(
+      bounds,
+      boardBounds,
+      boardOutline,
+      componentName,
+    )
+  }
 
   const clearances = [
     { edge: "left" as const, clearance: bounds.min_x - boardBounds.min_x },
@@ -316,12 +343,24 @@ const getBoardEdgeStatus = (
   if (!selected) return null
 
   return {
-    component_name: componentName,
-    edge: selected.edge,
-    status: selected.clearance < 0 ? "outside" : "inside",
-    distance: Math.abs(selected.clearance),
+    status: {
+      component_name: componentName,
+      edge: selected.edge,
+      status: selected.clearance < 0 ? "outside" : "inside",
+      distance: Math.abs(selected.clearance),
+    },
+    hasCardinalClearingMove: true,
   }
 }
+
+const getBoardEdgeStatus = (
+  bounds: Bounds | null,
+  boardBounds: Bounds | null,
+  componentName: string,
+  boardOutline: readonly PcbPoint[] | null = null,
+): ComponentBoardEdgeStatus | null =>
+  getBoardEdgeAssessment(bounds, boardBounds, componentName, boardOutline)
+    ?.status ?? null
 
 const formatBoardEdgeStatus = (status: ComponentBoardEdgeStatus): string =>
   `${fmtMm(status.distance)} ${status.status} ${status.edge} edge`
@@ -453,6 +492,7 @@ const buildComponentContexts = (
   components: ComponentContext[]
   componentByName: Map<string, ComponentContext>
   boardBounds: Bounds | null
+  boardOutline: PcbPoint[] | null
 } => {
   const components: ComponentContext[] = []
   const sourceComponentsById = new Map<string, ComponentContext>()
@@ -773,11 +813,13 @@ const buildComponentContexts = (
 
   const pcbBoard = circuitJson.find((el) => el.type === "pcb_board")
   const boardBounds = getBoardBounds(pcbBoard)
+  const boardOutline = getNonRectangularBoardOutline(pcbBoard, boardBounds)
 
   return {
     components,
     componentByName,
     boardBounds,
+    boardOutline,
   }
 }
 
@@ -863,9 +905,14 @@ const isBoundsEmpty = (
   bounds: Bounds,
   occupiedBounds: Bounds[],
   occupiedIndex: Flatbush | null,
+  boardOutline: readonly PcbPoint[] | null = null,
 ): boolean => {
   if (bounds.width <= GEOMETRY_EPSILON || bounds.height <= GEOMETRY_EPSILON) {
     return true
+  }
+
+  if (boardOutline && !isBoundsInsidePolygon(bounds, boardOutline)) {
+    return false
   }
 
   const candidates = occupiedIndex
@@ -922,6 +969,7 @@ const getExpansionDelta = (
   direction: "left" | "right" | "up" | "down",
   occupiedBounds: Bounds[],
   occupiedIndex: Flatbush | null,
+  boardOutline: readonly PcbPoint[] | null = null,
 ): number => {
   const searchIndices = (() => {
     switch (direction) {
@@ -982,9 +1030,10 @@ const getExpansionDelta = (
       )
     })
 
+  let delta: number
   switch (direction) {
     case "left":
-      return Math.max(
+      delta = Math.max(
         0,
         Math.min(
           bounds.min_x - boardBounds.min_x,
@@ -995,8 +1044,9 @@ const getExpansionDelta = (
             .map((candidate) => bounds.min_x - candidate.max_x),
         ),
       )
+      break
     case "right":
-      return Math.max(
+      delta = Math.max(
         0,
         Math.min(
           boardBounds.max_x - bounds.max_x,
@@ -1007,8 +1057,9 @@ const getExpansionDelta = (
             .map((candidate) => candidate.min_x - bounds.max_x),
         ),
       )
+      break
     case "down":
-      return Math.max(
+      delta = Math.max(
         0,
         Math.min(
           bounds.min_y - boardBounds.min_y,
@@ -1019,8 +1070,9 @@ const getExpansionDelta = (
             .map((candidate) => bounds.min_y - candidate.max_y),
         ),
       )
+      break
     case "up":
-      return Math.max(
+      delta = Math.max(
         0,
         Math.min(
           boardBounds.max_y - bounds.max_y,
@@ -1031,7 +1083,14 @@ const getExpansionDelta = (
             .map((candidate) => candidate.min_y - bounds.max_y),
         ),
       )
+      break
   }
+
+  if (!boardOutline) return delta
+  return Math.min(
+    delta,
+    getPolygonExpansionLimit(bounds, direction, boardOutline),
+  )
 }
 
 const expandBounds = (
@@ -1077,6 +1136,7 @@ const growBoundsInDirection = (
   occupiedBounds: Bounds[],
   occupiedIndex: Flatbush | null,
   direction: "left" | "right" | "up" | "down",
+  boardOutline: readonly PcbPoint[] | null = null,
 ): Bounds => {
   const delta = getExpansionDelta(
     initialBounds,
@@ -1084,11 +1144,12 @@ const growBoundsInDirection = (
     direction,
     occupiedBounds,
     occupiedIndex,
+    boardOutline,
   )
   if (delta <= GEOMETRY_EPSILON) return initialBounds
 
   const nextBounds = expandBounds(initialBounds, direction, delta)
-  return isBoundsEmpty(nextBounds, occupiedBounds, occupiedIndex)
+  return isBoundsEmpty(nextBounds, occupiedBounds, occupiedIndex, boardOutline)
     ? nextBounds
     : initialBounds
 }
@@ -1098,6 +1159,7 @@ const growRectangleFully = (
   boardBounds: Bounds,
   occupiedBounds: Bounds[],
   occupiedIndex: Flatbush | null,
+  boardOutline: readonly PcbPoint[] | null = null,
 ): Bounds => {
   let currentBounds = initialBounds
 
@@ -1110,10 +1172,18 @@ const growRectangleFully = (
           direction,
           occupiedBounds,
           occupiedIndex,
+          boardOutline,
         )
         if (delta <= GEOMETRY_EPSILON) return null
         const nextBounds = expandBounds(currentBounds, direction, delta)
-        if (!isBoundsEmpty(nextBounds, occupiedBounds, occupiedIndex))
+        if (
+          !isBoundsEmpty(
+            nextBounds,
+            occupiedBounds,
+            occupiedIndex,
+            boardOutline,
+          )
+        )
           return null
         return {
           direction,
@@ -1148,8 +1218,14 @@ const getLargestEmptySpaceFromPoint = (
   boardBounds: Bounds,
   occupiedBounds: Bounds[],
   occupiedIndex: Flatbush | null,
+  boardOutline: readonly PcbPoint[] | null = null,
 ): Bounds | null => {
   if (isPointOccupied(x, y, occupiedBounds, occupiedIndex)) return null
+  if (boardOutline && !isPointStrictlyInsidePolygon(x, y, boardOutline)) {
+    return null
+  }
+
+  const seedEpsilon = GEOMETRY_EPSILON
 
   const horizontalSpan = (["left", "right"] as const).reduce(
     (bounds, direction) =>
@@ -1159,8 +1235,9 @@ const getLargestEmptySpaceFromPoint = (
         occupiedBounds,
         occupiedIndex,
         direction,
+        boardOutline,
       ),
-    createBounds(x, x, y - GEOMETRY_EPSILON, y + GEOMETRY_EPSILON),
+    createBounds(x, x, y - seedEpsilon, y + seedEpsilon),
   )
 
   const verticalSpan = (["up", "down"] as const).reduce(
@@ -1171,8 +1248,9 @@ const getLargestEmptySpaceFromPoint = (
         occupiedBounds,
         occupiedIndex,
         direction,
+        boardOutline,
       ),
-    createBounds(x - GEOMETRY_EPSILON, x + GEOMETRY_EPSILON, y, y),
+    createBounds(x - seedEpsilon, x + seedEpsilon, y, y),
   )
 
   const horizontalFirst = growRectangleFully(
@@ -1184,12 +1262,14 @@ const getLargestEmptySpaceFromPoint = (
           occupiedBounds,
           occupiedIndex,
           direction,
+          boardOutline,
         ),
       horizontalSpan,
     ),
     boardBounds,
     occupiedBounds,
     occupiedIndex,
+    boardOutline,
   )
 
   const verticalFirst = growRectangleFully(
@@ -1201,12 +1281,14 @@ const getLargestEmptySpaceFromPoint = (
           occupiedBounds,
           occupiedIndex,
           direction,
+          boardOutline,
         ),
       verticalSpan,
     ),
     boardBounds,
     occupiedBounds,
     occupiedIndex,
+    boardOutline,
   )
 
   const horizontalArea = horizontalFirst.width * horizontalFirst.height
@@ -1243,18 +1325,25 @@ const buildLargeEmptySpaces = (
   occupiedIndex: Flatbush | null,
   boardArea: number,
   thresholdArea: number,
+  boardOutline: readonly PcbPoint[] | null = null,
 ): PlacementEmptySpace[] => {
   const emptySpaceIndex = new RBush<EmptySpaceIndexItem>()
-  const sampleXs = getSampleAxisValues(
-    boardBounds.min_x,
-    boardBounds.max_x,
-    EMPTY_SPACE_SAMPLE_STEP_MM,
-  )
-  const sampleYs = getSampleAxisValues(
-    boardBounds.min_y,
-    boardBounds.max_y,
-    EMPTY_SPACE_SAMPLE_STEP_MM,
-  )
+  const sampleXs = getUniqueSortedCoordinates([
+    ...getSampleAxisValues(
+      boardBounds.min_x,
+      boardBounds.max_x,
+      EMPTY_SPACE_SAMPLE_STEP_MM,
+    ),
+    ...(boardOutline ? getOutlineSampleAxisValues(boardOutline, "x") : []),
+  ])
+  const sampleYs = getUniqueSortedCoordinates([
+    ...getSampleAxisValues(
+      boardBounds.min_y,
+      boardBounds.max_y,
+      EMPTY_SPACE_SAMPLE_STEP_MM,
+    ),
+    ...(boardOutline ? getOutlineSampleAxisValues(boardOutline, "y") : []),
+  ])
 
   let sequenceNumber = 0
 
@@ -1266,6 +1355,7 @@ const buildLargeEmptySpaces = (
         boardBounds,
         occupiedBounds,
         occupiedIndex,
+        boardOutline,
       )
 
       if (!bounds) continue
@@ -1318,10 +1408,13 @@ const buildLargeEmptySpaces = (
 const buildBoardTopLayerReport = (
   components: ComponentContext[],
   boardBounds: Bounds | null,
+  boardOutline: readonly PcbPoint[] | null = null,
 ): PlacementBoardTopLayerReport | null => {
   if (!boardBounds) return null
 
-  const boardArea = boardBounds.width * boardBounds.height
+  const boardArea = boardOutline
+    ? getPolygonArea(boardOutline)
+    : boardBounds.width * boardBounds.height
   const largeEmptySpaceThresholdArea =
     boardArea * LARGE_EMPTY_SPACE_THRESHOLD_RATIO
 
@@ -1372,7 +1465,11 @@ const buildBoardTopLayerReport = (
       )
 
       row.push(isOccupied)
-      if (isOccupied) occupiedArea += cellBounds.width * cellBounds.height
+      if (isOccupied) {
+        occupiedArea += boardOutline
+          ? getRectPolygonIntersectionArea(cellBounds, boardOutline)
+          : cellBounds.width * cellBounds.height
+      }
     }
 
     occupied.push(row)
@@ -1384,6 +1481,7 @@ const buildBoardTopLayerReport = (
     occupiedIndex,
     boardArea,
     largeEmptySpaceThresholdArea,
+    boardOutline,
   )
 
   return {
@@ -1655,19 +1753,23 @@ const buildIssues = ({
   circuitJson,
   components,
   boardBounds,
+  boardOutline,
 }: {
   circuitJson: CircuitElement[]
   components: ComponentContext[]
   boardBounds: Bounds | null
+  boardOutline: readonly PcbPoint[] | null
 }): PlacementIssue[] => {
   const issues: PlacementIssue[] = []
 
   for (const component of components) {
-    const boardEdgeStatus = getBoardEdgeStatus(
+    const boardEdgeAssessment = getBoardEdgeAssessment(
       component.bounds,
       boardBounds,
       component.name,
+      boardOutline,
     )
+    const boardEdgeStatus = boardEdgeAssessment?.status
     if (!boardEdgeStatus || boardEdgeStatus.status !== "outside") continue
 
     const moveDirection = getMoveDirectionForEdge(boardEdgeStatus.edge)
@@ -1678,7 +1780,9 @@ const buildIssues = ({
         clearance: -boardEdgeStatus.distance,
         severity: 220 + boardEdgeStatus.distance * 100,
         summary: `${component.name} is ${fmtMm(boardEdgeStatus.distance)} outside ${boardEdgeStatus.edge} edge`,
-        suggested_move: `move ${component.name} ${fmtMm(boardEdgeStatus.distance)} ${moveDirection} to clear ${boardEdgeStatus.edge} edge`,
+        suggested_move: boardEdgeAssessment.hasCardinalClearingMove
+          ? `move ${component.name} ${fmtMm(boardEdgeStatus.distance)} ${moveDirection} to clear ${boardEdgeStatus.edge} edge`
+          : undefined,
       }),
     )
   }
@@ -1936,6 +2040,7 @@ const buildCountsByType = (
 const buildComponentStatuses = (
   components: ComponentContext[],
   boardBounds: Bounds | null,
+  boardOutline: readonly PcbPoint[] | null,
   issues: PlacementIssue[],
 ): PlacementComponentStatus[] =>
   components.map((component) => {
@@ -1980,6 +2085,7 @@ const buildComponentStatuses = (
         component.bounds,
         boardBounds,
         component.name,
+        boardOutline,
       ),
       issues: componentIssues,
     }
@@ -2135,11 +2241,21 @@ export const formatPlacementAnalysisReport = (
 export const buildPlacementAnalysisReport = (
   circuitJson: CircuitElement[],
 ): PlacementAnalysisReport => {
-  const { components, boardBounds } = buildComponentContexts(circuitJson)
-  const issues = buildIssues({ circuitJson, components, boardBounds })
+  const { components, boardBounds, boardOutline } =
+    buildComponentContexts(circuitJson)
+  const issues = buildIssues({
+    circuitJson,
+    components,
+    boardBounds,
+    boardOutline,
+  })
   const clusters = buildClusters(components, issues)
   const countsByType = buildCountsByType(issues)
-  const boardTopLayer = buildBoardTopLayerReport(components, boardBounds)
+  const boardTopLayer = buildBoardTopLayerReport(
+    components,
+    boardBounds,
+    boardOutline,
+  )
 
   return {
     summary: {
@@ -2149,7 +2265,12 @@ export const buildPlacementAnalysisReport = (
       likelyBadClusters: clusters,
     },
     boardTopLayer,
-    components: buildComponentStatuses(components, boardBounds, issues),
+    components: buildComponentStatuses(
+      components,
+      boardBounds,
+      boardOutline,
+      issues,
+    ),
     issues,
   }
 }

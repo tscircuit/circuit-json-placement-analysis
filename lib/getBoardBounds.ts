@@ -1,16 +1,5 @@
+import { getBoardOutline, isFinitePoint } from "./board-outline-geometry"
 import type { PlacementAreaBounds } from "./types"
-
-type PcbPoint = { x: number; y: number }
-
-const isFinitePoint = (point: unknown): point is PcbPoint =>
-  typeof point === "object" &&
-  point !== null &&
-  "x" in point &&
-  "y" in point &&
-  typeof point.x === "number" &&
-  Number.isFinite(point.x) &&
-  typeof point.y === "number" &&
-  Number.isFinite(point.y)
 
 /** Axis-aligned board extents in PCB coordinates (mm, +X right, +Y up).
  * Circuit JSON outline points already include translation; board.center is
@@ -19,12 +8,8 @@ const isFinitePoint = (point: unknown): point is PcbPoint =>
 export const getBoardBounds = (
   board: Record<string, unknown> | undefined,
 ): PlacementAreaBounds | null => {
-  const outline = board?.outline
-  if (
-    Array.isArray(outline) &&
-    outline.length >= 3 &&
-    outline.every(isFinitePoint)
-  ) {
+  const outline = getBoardOutline(board)
+  if (outline) {
     const min_x = Math.min(...outline.map((point) => point.x))
     const max_x = Math.max(...outline.map((point) => point.x))
     const min_y = Math.min(...outline.map((point) => point.y))

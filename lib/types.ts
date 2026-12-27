@@ -84,6 +84,7 @@ export interface RelativeComponentEdgeToBoardEdgePosition {
     | "pcbBottomEdgeY"
   board_edge: "board.minX" | "board.maxX" | "board.minY" | "board.maxY"
   offset: number
+  is_off_board?: boolean
 }
 
 export interface ComponentPadClearance {

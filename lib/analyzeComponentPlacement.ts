@@ -1,3 +1,8 @@
+import {
+  getNonRectangularBoardOutline,
+  getOutsidePolygonBoardEdgeStatus,
+  isBoundsInsidePolygon,
+} from "./board-outline-geometry"
 import { getBoardBounds } from "./getBoardBounds"
 import type {
   AnalysisLineItem,
@@ -6,9 +11,9 @@ import type {
   ComponentBounds,
   ComponentOrientation,
   ComponentPadClearance,
-  DirectPinToPinDistance,
   ComponentPositionDefinedAs,
   ComponentSize,
+  DirectPinToPinDistance,
   RelativeComponentEdgeToBoardEdgePosition,
   RelativeComponentToBoardPosition,
   RelativeComponentToComponentPosition,
@@ -237,8 +242,12 @@ const lineItemToString = (lineItem: AnalysisLineItem): string => {
       return `${lineItem.component_name}.size=(width=${fmtMm(lineItem.width)}, height=${fmtMm(lineItem.height)})`
     case "component_orientation":
       return `${lineItem.component_name}.orientation=${lineItem.orientation}`
-    case "relative_component_edge_to_board_edge_position":
-      return `${lineItem.component_name}.${lineItem.component_edge}=calc(${lineItem.board_edge}${withSignedMm(lineItem.offset)})${isOffBoardEdgeOffset(lineItem.board_edge, lineItem.offset) ? " [offboard]" : ""}`
+    case "relative_component_edge_to_board_edge_position": {
+      const isOffBoard =
+        lineItem.is_off_board ??
+        isOffBoardEdgeOffset(lineItem.board_edge, lineItem.offset)
+      return `${lineItem.component_name}.${lineItem.component_edge}=calc(${lineItem.board_edge}${withSignedMm(lineItem.offset)})${isOffBoard ? " [offboard]" : ""}`
+    }
     case "component_pad_clearance":
       return `${lineItem.component_name}.padClearance=${fmtMm(lineItem.clearance)} [nearest=${lineItem.nearest_pad_name}]`
     case "direct_pin_to_pin_distance":
@@ -402,6 +411,7 @@ export const analyzeComponentPlacement = (
   const boardCenterX = boardCenter ? toNumber(boardCenter.x) : null
   const boardCenterY = boardCenter ? toNumber(boardCenter.y) : null
   const boardBounds = getBoardBounds(pcbBoard)
+  const boardOutline = getNonRectangularBoardOutline(pcbBoard, boardBounds)
 
   if (componentBounds !== null && boardBounds !== null) {
     const boardMinX = boardBounds.min_x
@@ -447,6 +457,20 @@ export const analyzeComponentPlacement = (
             board_edge: "board.maxY",
             offset: topOffsetFromBoardMaxY,
           }
+
+    if (boardOutline && !isBoundsInsidePolygon(componentBounds, boardOutline)) {
+      const { status: outsideStatus } = getOutsidePolygonBoardEdgeStatus(
+        componentBounds,
+        boardBounds,
+        boardOutline,
+        componentName,
+      )
+      if (outsideStatus.edge === "left" || outsideStatus.edge === "right") {
+        nearestHorizontal.is_off_board = true
+      } else {
+        nearestVertical.is_off_board = true
+      }
+    }
 
     lineItems.push(nearestHorizontal)
     lineItems.push(nearestVertical)
